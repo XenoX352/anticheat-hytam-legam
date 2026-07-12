@@ -10,6 +10,7 @@
 #include <pawn-requests>
 #include <Pawn.RakNet>
 #include <vehicle-streamer>
+#include <pp-dialog-pages>
 
 #define AC_MAX_HEALTH            100.0
 #define AC_MAX_ARMOUR            100.0
@@ -30,6 +31,7 @@
 #define AC_NOPS_THRESHOLD        50
 #define AC_MAX_PLAYER_OBJECTS    2000
 #define AC_WEBHOOK_URL           "https://discord.com/api/webhooks/your_webhook_id"
+#define AC_DIALOG_ITEMS_PER_PAGE 15
 
 #define DIALOG_AC_SETTINGS       13000
 
@@ -59,6 +61,10 @@ enum {
     AC_CHECK_WALLHACK,
     AC_CHECK_PICKUPHACK,
     AC_CHECK_TUNINGHACK,
+    AC_CHECK_PICKUPCRASH,
+    AC_CHECK_VEHICLEMODCRASH,
+    AC_CHECK_DRIVEBYCRASH,
+    AC_CHECK_INVALID_PACKET,
     AC_CHECK_COUNT
 };
 
@@ -68,7 +74,7 @@ new bool:g_acCheckEnabled[AC_CHECK_COUNT] = {
     true, true, true, true, true,
     true, true, true, true, true,
     true, true, true, true, true,
-    true
+    true, true, true, true
 };
 
 static const g_acCheckNames[AC_CHECK_COUNT][] = {
@@ -96,7 +102,11 @@ static const g_acCheckNames[AC_CHECK_COUNT][] = {
     "Monetloader",
     "Wallhack",
     "Pickup Hack",
-    "Tuning Hack"
+    "Tuning Hack",
+    "Pickup Crash",
+    "Vehicle Mod Crash",
+    "Drive-by Crash",
+    "Invalid Packet"
 };
 
 enum E_AC_DATA {
@@ -128,7 +138,9 @@ enum E_AC_DATA {
     acLastHitTick,
     acLastShotWeapon,
     acLastShotTickPrecise,
-    acLastPlayerObjectCount
+    acLastPlayerObjectCount,
+    acPickupTick,
+    acCarModTick
 }
 static g_acData[MAX_PLAYERS][E_AC_DATA];
 
@@ -167,6 +179,8 @@ static stock AC_ResetPlayerVars(playerid) {
     g_acData[playerid][acShotCount] = 0;
     g_acData[playerid][acHitCount] = 0;
     g_acData[playerid][acLastPlayerObjectCount] = 0;
+    g_acData[playerid][acPickupTick] = 0;
+    g_acData[playerid][acCarModTick] = 0;
     GetPlayerPos(playerid, g_acData[playerid][acPos][0], g_acData[playerid][acPos][1], g_acData[playerid][acPos][2]);
     GetPlayerHealth(playerid, g_acData[playerid][acLastHP]);
     GetPlayerArmour(playerid, g_acData[playerid][acLastAP]);
@@ -546,10 +560,12 @@ IPacket:AC_PACKET_PLAYER_SYNC(playerid, BitStream:bs) {
 }
 
 IPacket:AC_PACKET_RPC(playerid, BitStream:bs) {
-    if (!g_acData[playerid][acEnabled] || !g_acCheckEnabled[AC_CHECK_CRASH]) return 1;
+    if (!g_acData[playerid][acEnabled]) return 1;
+
     new rpcid;
     BS_ReadUint8(bs, rpcid);
-    if (rpcid == 71) {
+
+    if (g_acCheckEnabled[AC_CHECK_CRASH] && rpcid == 71) {
         new vehicleid;
         BS_ReadUint16(bs, vehicleid);
         if (!IsValidVehicle(vehicleid)) {
@@ -557,21 +573,60 @@ IPacket:AC_PACKET_RPC(playerid, BitStream:bs) {
             return 0;
         }
     }
+
+    if (g_acCheckEnabled[AC_CHECK_PICKUPCRASH] && rpcid == 95) {
+        new pickupid;
+        BS_ReadUint16(bs, pickupid);
+        if (pickupid < 0 || pickupid >= MAX_PICKUPS) {
+            AC_OnCheatDetected(playerid, AC_CHECK_PICKUPCRASH, "Invalid pickup ID");
+            return 0;
+        }
+    }
+
+    if (g_acCheckEnabled[AC_CHECK_VEHICLEMODCRASH] && rpcid == 73) {
+        new vehicleid, componentid;
+        BS_ReadUint16(bs, vehicleid);
+        BS_ReadUint16(bs, componentid);
+        if (componentid < 1000 || componentid > 1193) {
+            AC_OnCheatDetected(playerid, AC_CHECK_VEHICLEMODCRASH, "Invalid vehicle component");
+            return 0;
+        }
+    }
+
+    if (g_acCheckEnabled[AC_CHECK_DRIVEBYCRASH] && rpcid == 22) {
+        new vehicleid;
+        BS_ReadUint16(bs, vehicleid);
+        if (!IsValidVehicle(vehicleid)) {
+            AC_OnCheatDetected(playerid, AC_CHECK_DRIVEBYCRASH, "Drive-by on invalid vehicle");
+            return 0;
+        }
+    }
+
     return 1;
 }
 
 IPacket:AC_INCOMING_PACKET(playerid, packetid, BitStream:bs) {
-    if (!g_acData[playerid][acEnabled] || !g_acCheckEnabled[AC_CHECK_NOPS]) return 1;
-    static ac_packetCount[MAX_PLAYERS], ac_packetTimer[MAX_PLAYERS];
-    new tick = GetTickCount();
-    if (tick - ac_packetTimer[playerid] > 1000) {
-        ac_packetCount[playerid] = 0;
-        ac_packetTimer[playerid] = tick;
+    if (!g_acData[playerid][acEnabled]) return 1;
+
+    if (g_acCheckEnabled[AC_CHECK_NOPS]) {
+        static ac_packetCount[MAX_PLAYERS], ac_packetTimer[MAX_PLAYERS];
+        new tick = GetTickCount();
+        if (tick - ac_packetTimer[playerid] > 1000) {
+            ac_packetCount[playerid] = 0;
+            ac_packetTimer[playerid] = tick;
+        }
+        ac_packetCount[playerid]++;
+        if (ac_packetCount[playerid] > AC_NOPS_THRESHOLD) {
+            AC_OnCheatDetected(playerid, AC_CHECK_NOPS, "Packet flood / NoPS");
+            return 0;
+        }
     }
-    ac_packetCount[playerid]++;
-    if (ac_packetCount[playerid] > AC_NOPS_THRESHOLD) {
-        AC_OnCheatDetected(playerid, AC_CHECK_NOPS, "Packet flood / NoPS");
-        return 0;
+
+    if (g_acCheckEnabled[AC_CHECK_INVALID_PACKET]) {
+        if (packetid < 0 || packetid > 255) {
+            AC_OnCheatDetected(playerid, AC_CHECK_INVALID_PACKET, "Invalid packet ID");
+            return 0;
+        }
     }
     return 1;
 }
@@ -588,22 +643,30 @@ hook OnGameModeInit() {
 
 YCMD:acsettingslegam(playerid, params[], help) {
     if (!IsPlayerAdmin(playerid)) return 0;
-    new dialogStr[2048] = "Anti-Cheat Settings\n";
-    for (new i = 0; i < AC_CHECK_COUNT; i++) {
-        new line[64];
-        format(line, sizeof(line), "%s %s\n", g_acCheckEnabled[i] ? "{00FF00}[ON]" : "{FF0000}[OFF]", g_acCheckNames[i]);
-        strcat(dialogStr, line);
+
+    new totalItems = AC_CHECK_COUNT;
+    new dialogItems[AC_CHECK_COUNT][64];
+    for (new i = 0; i < totalItems; i++) {
+        format(dialogItems[i], sizeof(dialogItems[]), "%s %s",
+            g_acCheckEnabled[i] ? "{00FF00}[ON]" : "{FF0000}[OFF]",
+            g_acCheckNames[i]);
     }
-    ShowPlayerDialog(playerid, DIALOG_AC_SETTINGS, DIALOG_STYLE_LIST, "AC Settings", dialogStr, "Toggle", "Close");
+
+    Dialog_OpenPaged(playerid, DIALOG_AC_SETTINGS, DIALOG_STYLE_LIST, "AC Settings",
+        dialogItems, totalItems, AC_DIALOG_ITEMS_PER_PAGE, "Toggle", "Close");
     return 1;
 }
 
 hook OnDialogResponse(playerid, dialogid, response, listitem, inputtext[]) {
     if (dialogid == DIALOG_AC_SETTINGS && response) {
-        if (0 <= listitem < AC_CHECK_COUNT) {
-            g_acCheckEnabled[listitem] = !g_acCheckEnabled[listitem];
+        static totalItems = AC_CHECK_COUNT;
+        new page = GetPVarInt(playerid, "AC_DialogPage");
+        new realIndex = page * AC_DIALOG_ITEMS_PER_PAGE + listitem;
+        if (0 <= realIndex < totalItems) {
+            g_acCheckEnabled[realIndex] = !g_acCheckEnabled[realIndex];
             new str[128];
-            format(str, sizeof(str), "Anti-Cheat '%s' is now %s", g_acCheckNames[listitem], g_acCheckEnabled[listitem] ? "enabled" : "disabled");
+            format(str, sizeof(str), "Anti-Cheat '%s' is now %s", g_acCheckNames[realIndex],
+                g_acCheckEnabled[realIndex] ? "enabled" : "disabled");
             SendClientMessage(playerid, 0x00FF00FF, str);
             cmd_acsettingslegam(playerid, "");
         }
